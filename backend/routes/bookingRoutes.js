@@ -1,79 +1,127 @@
 const express = require("express");
+const mongoose = require("mongoose");
 const Booking = require("../models/Booking");
 const Facility = require("../models/Facility");
+const { requireAuth, requireRole } = require("../middleware/auth");
+const { bookable, nowParts } = require("../utils/time");
+
 const router = express.Router();
+router.use(requireAuth);
 
-// Book a facility
-router.post("/book", async (req, res) => {
-  const { studentEmail, facility, gender, slot } = req.body;
+const MAX_ACTIVE_PER_STUDENT = Number(process.env.MAX_ACTIVE_BOOKINGS || 3);
+const populated = (q) => q.populate("facility", "name location").populate("student", "name email").populate("decidedBy", "name role");
 
+async function freeSlots(facility, date) {
+  const taken = new Set((await Booking.find({ facility: facility._id, date, active: true }).select("slot")).map((b) => b.slot));
+  return facility.slots.filter((s) => !taken.has(s) && !bookable(date, s));
+}
+
+// Student requests a slot
+router.post("/", requireRole("student"), async (req, res, next) => {
   try {
-    // Find the facility by name and gender
-    const facilityData = await Facility.findOne({ name: facility, gender });
-    if (!facilityData) 
-      return res.status(404).json({ message: "Facility not found for the specified gender" });
+    const { facilityId, date, slot } = req.body;
+    if (!mongoose.isValidObjectId(facilityId)) return res.status(404).json({ message: "Facility not found" });
+    const facility = await Facility.findById(facilityId);
+    if (!facility || !(facility.gender === "all" || facility.gender === req.user.gender)) {
+      return res.status(404).json({ message: "Facility not found" });
+    }
+    if (!facility.slots.includes(slot)) return res.status(400).json({ message: "Choose one of this facility's slots" });
+    const problem = bookable(String(date), slot);
+    if (problem) return res.status(400).json({ message: problem });
 
-    // Check if the slot is already booked
-    const existingBooking = await Booking.findOne({
-      facility: facilityData.name, // Using facility name instead of ID
-      "slot.date": slot.date,
-      "slot.time": slot.time,
-    });
-
-    if (existingBooking) {
-      const availableSlots = facilityData.availableSlots.filter((t) => t !== slot.time);
-      return res.status(400).json({ message: "Slot unavailable", suggestions: availableSlots });
+    const { date: today } = nowParts();
+    const upcoming = await Booking.countDocuments({ student: req.user._id, active: true, date: { $gte: today } });
+    if (upcoming >= MAX_ACTIVE_PER_STUDENT) {
+      return res.status(429).json({ message: `You can hold at most ${MAX_ACTIVE_PER_STUDENT} upcoming bookings. Cancel one first.` });
     }
 
-    // Create a new booking
-    const newBooking = new Booking({
-      studentEmail,
-      facility: facilityData.name, // Use facility name
-      slot,
-      status: "pending",
-    });
-
-    await newBooking.save();
-    res.json({ message: "Booking requested", booking: newBooking });
-  } catch (error) {
-    res.status(500).json({ message: "Server error", error: error.message });
+    try {
+      const booking = await Booking.create({ student: req.user._id, facility: facility._id, date, slot });
+      res.status(201).json(await populated(Booking.findById(booking._id)));
+    } catch (err) {
+      if (err.code === 11000) {
+        return res.status(409).json({ message: "Someone just booked that slot", suggestions: await freeSlots(facility, date) });
+      }
+      throw err;
+    }
+  } catch (err) {
+    next(err);
   }
 });
 
-// Get student bookings (shows all bookings of a student)
-router.get("/student/:email", async (req, res) => {
+router.get("/mine", requireRole("student"), async (req, res, next) => {
   try {
-    const bookings = await Booking.find({ studentEmail: req.params.email });
-    res.json(bookings);
-  } catch (error) {
-    res.status(500).json({ message: "Server error", error: error.message });
+    res.json(await populated(Booking.find({ student: req.user._id }).sort({ date: -1, slot: -1 })));
+  } catch (err) {
+    next(err);
   }
 });
 
-// Get only pending bookings for staff dashboard
-router.get("/staff", async (req, res) => {
+// Staff see bookings for their own facility only; admins see everything.
+router.get("/manage", requireRole("staff", "admin"), async (req, res, next) => {
   try {
-    const bookings = await Booking.find({ status: "pending" }); // Fetch only pending ones
-    res.json(bookings);
-  } catch (error) {
-    res.status(500).json({ message: "Server error", error: error.message });
+    const filter = req.user.role === "staff" ? { facility: req.user.facility } : {};
+    if (req.query.status) filter.status = String(req.query.status);
+    res.json(await populated(Booking.find(filter).sort({ date: 1, slot: 1 })));
+  } catch (err) {
+    next(err);
   }
 });
 
-// Staff updates booking status (accept/reject)
-router.put("/update/:id", async (req, res) => {
-  const { status } = req.body;
-
+async function load(req, res, next) {
   try {
+    if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ message: "Booking not found" });
     const booking = await Booking.findById(req.params.id);
-    if (!booking) return res.status(404).json({ message: "Booking not found" });
+    const u = req.user;
+    const allowed =
+      booking &&
+      (u.role === "admin" ||
+        (u.role === "staff" && u.facility && booking.facility.equals(u.facility)) ||
+        (u.role === "student" && booking.student.equals(u._id)));
+    if (!allowed) return res.status(404).json({ message: "Booking not found" });
+    req.booking = booking;
+    next();
+  } catch (err) {
+    next(err);
+  }
+}
 
-    booking.status = status;
-    await booking.save();
+async function decide(req, res, next, status) {
+  try {
+    const b = req.booking;
+    if (b.status !== "pending") return res.status(409).json({ message: `Booking is already ${b.status}` });
+    if (status === "rejected") {
+      const reason = String(req.body.reason || "").trim();
+      if (!reason) return res.status(400).json({ message: "Give a reason so the student knows why" });
+      b.reason = reason.slice(0, 300);
+      b.active = false; // frees the slot for others
+    }
+    b.status = status;
+    b.decidedBy = req.user._id;
+    await b.save();
+    res.json(await populated(Booking.findById(b._id)));
+  } catch (err) {
+    next(err);
+  }
+}
 
-    res.json({ message: `Booking ${status}`, booking });
-  } catch (error) {
-    res.status(500).json({ message: "Server error", error: error.message });
+router.post("/:id/approve", requireRole("staff", "admin"), load, (req, res, next) => decide(req, res, next, "approved"));
+router.post("/:id/reject", requireRole("staff", "admin"), load, (req, res, next) => decide(req, res, next, "rejected"));
+
+router.post("/:id/cancel", requireRole("student"), load, async (req, res, next) => {
+  try {
+    const b = req.booking;
+    if (!b.active) return res.status(409).json({ message: `Booking is already ${b.status}` });
+    const { date: today, time } = nowParts();
+    if (b.date < today || (b.date === today && b.slot.slice(0, 5) <= time)) {
+      return res.status(409).json({ message: "This slot has already started" });
+    }
+    b.status = "cancelled";
+    b.active = false;
+    await b.save();
+    res.json(await populated(Booking.findById(b._id)));
+  } catch (err) {
+    next(err);
   }
 });
 

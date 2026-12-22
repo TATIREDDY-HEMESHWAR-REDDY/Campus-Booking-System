@@ -1,66 +1,59 @@
-const express = require('express');
-const Facility = require('../models/Facility');
+const express = require("express");
+const mongoose = require("mongoose");
+const Facility = require("../models/Facility");
+const Booking = require("../models/Booking");
+const { requireAuth, requireRole } = require("../middleware/auth");
+const { bookable, nowParts } = require("../utils/time");
+
 const router = express.Router();
+router.use(requireAuth);
 
-// Get all facilities
-router.get('/', async (req, res) => {
-    try {
-        const facilities = await Facility.find();
-        res.json(facilities);
-    } catch (error) {
-        res.status(500).json({ message: "Server error" });
-    }
+// Students only see facilities open to them.
+const visibleTo = (user) => (user.role === "student" ? { gender: { $in: ["all", user.gender] } } : {});
+
+router.get("/", async (req, res, next) => {
+  try {
+    res.json(await Facility.find(visibleTo(req.user)).sort({ name: 1 }));
+  } catch (err) {
+    next(err);
+  }
 });
 
-// Get available slots for a facility based on gender
-router.get('/:facilityName/:gender', async (req, res) => {
-    const { facilityName, gender } = req.params;
+// Slot availability for one day: which slots are free, taken or already past.
+router.get("/:id/availability", async (req, res, next) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ message: "Facility not found" });
+    const facility = await Facility.findOne({ _id: req.params.id, ...visibleTo(req.user) });
+    if (!facility) return res.status(404).json({ message: "Facility not found" });
+    const date = String(req.query.date || nowParts().date);
 
-    try {
-        const facility = await Facility.findOne({ name: facilityName });
-        if (!facility) return res.status(404).json({ message: "Facility not found" });
-
-        res.json({
-            location: facility.locations[gender],
-            availableSlots: facility.availableSlots.filter(slot => slot.status === 'available')
-        });
-    } catch (error) {
-        res.status(500).json({ message: "Server error" });
-    }
-});
-// Add a new facility
-router.post('/', async (req, res) => {
-    try {
-        const { name, location, availableSlots, gender } = req.body;
-
-        if (!name || !location || !availableSlots || !gender) {
-            return res.status(400).json({ message: "All fields are required" });
-        }
-
-        const newFacility = new Facility({ name, location, availableSlots, gender });
-        await newFacility.save();
-
-        res.status(201).json({ message: "Facility added successfully", facility: newFacility });
-    } catch (error) {
-        console.error("Error adding facility:", error);
-        res.status(500).json({ message: "Server error", error });
-    }
-});
-router.get("/:name", async (req, res) => {
-    try {
-        const facilityName = req.params.name;
-        const facility = await Facility.findOne({ name: facilityName });
-
-        if (!facility) {
-            return res.status(404).json({ message: "Facility not found" });
-        }
-
-        res.json({ availableSlots: facility.availableSlots });
-    } catch (error) {
-        console.error("Error fetching facility slots:", error);
-        res.status(500).json({ message: "Internal server error" });
-    }
+    const taken = await Booking.find({ facility: facility._id, date, active: true }).select("slot student");
+    const bySlot = new Map(taken.map((b) => [b.slot, b]));
+    const slots = facility.slots.map((slot) => {
+      const b = bySlot.get(slot);
+      const blocked = bookable(date, slot);
+      return {
+        slot,
+        state: b ? (b.student.equals(req.user._id) ? "yours" : "taken") : blocked ? "unavailable" : "free",
+        note: b ? undefined : blocked || undefined,
+      };
+    });
+    res.json({ facility, date, slots });
+  } catch (err) {
+    next(err);
+  }
 });
 
+router.post("/", requireRole("admin"), async (req, res, next) => {
+  try {
+    const { name, location, gender = "all", slots } = req.body;
+    if (await Facility.exists({ name })) return res.status(409).json({ message: "A facility with this name already exists" });
+    const facility = await Facility.create({ name, location, gender, slots });
+    res.status(201).json(facility);
+  } catch (err) {
+    if (err.name === "ValidationError") return res.status(400).json({ message: Object.values(err.errors)[0].message });
+    next(err);
+  }
+});
 
 module.exports = router;

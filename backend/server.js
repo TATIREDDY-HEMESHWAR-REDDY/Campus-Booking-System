@@ -1,25 +1,24 @@
-require('dotenv').config();
-const express = require('express');
-const cors = require('cors');
-const mongoose = require('mongoose');
-const connectDB = require('./config/db');
-const dotenv = require("dotenv");
-const authRoutes = require("./routes/authRoutes");
-const bookingRoutes = require("./routes/bookingRoutes");
-const facilityRoutes = require("./routes/facilityRoutes");
+require("dotenv").config();
+const mongoose = require("mongoose");
 
-dotenv.config();
-// Connect Database
-connectDB();
+for (const name of ["MONGO_URI", "JWT_SECRET"]) {
+  if (!process.env[name]) {
+    console.error(`${name} is not set. Copy .env.example to .env and fill it in.`);
+    process.exit(1);
+  }
+}
 
-const app = express();
-app.use(cors());
-app.use(express.json());
-
-// Routes
-app.use('/api/auth', require('./routes/authRoutes'));
-app.use('/api/facilities', require('./routes/facilityRoutes')); 
-app.use('/api/bookings', require('./routes/bookingRoutes'));
+const app = require("./app");
 const PORT = process.env.PORT || 5000;
-app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
-console.log("JWT Secret:", process.env.JWT_SECRET);
+
+mongoose
+  .connect(process.env.MONGO_URI)
+  .then(async () => {
+    await require("./models/Booking").syncIndexes();
+    console.log("MongoDB connected");
+    app.listen(PORT, () => console.log(`API running on http://localhost:${PORT}`));
+  })
+  .catch((err) => {
+    console.error("MongoDB connection error:", err.message);
+    process.exit(1);
+  });

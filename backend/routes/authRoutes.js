@@ -1,72 +1,59 @@
-const express = require('express');
-const bcrypt = require('bcryptjs');
-const jwt = require('jsonwebtoken');
-const Student = require('../models/Student');
-const Staff = require('../models/Staff');
+const express = require("express");
+const bcrypt = require("bcryptjs");
+const jwt = require("jsonwebtoken");
+const User = require("../models/User");
+const { requireAuth } = require("../middleware/auth");
 
 const router = express.Router();
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-// Student Registration
-router.post('/register/student', async (req, res) => {
-    const { email, password, gender } = req.body;
+const publicUser = (u) => ({
+  id: u._id,
+  name: u.name,
+  email: u.email,
+  role: u.role,
+  gender: u.gender,
+  facility: u.facility,
+});
+const sign = (u) => jwt.sign({ sub: u._id.toString() }, process.env.JWT_SECRET, { expiresIn: "8h" });
 
-    try {
-        const existingUser = await Student.findOne({ email });
-        if (existingUser) return res.status(400).json({ message: "User already exists" });
+// Public sign-up only creates students. Staff accounts are created by an admin.
+router.post("/register", async (req, res, next) => {
+  try {
+    const name = String(req.body.name || "").trim();
+    const email = String(req.body.email || "").trim().toLowerCase();
+    const password = String(req.body.password || "");
+    const gender = req.body.gender;
+    if (!name || !EMAIL_RE.test(email)) return res.status(400).json({ message: "Enter your name and a valid email" });
+    if (password.length < 8) return res.status(400).json({ message: "Password must be at least 8 characters" });
+    if (!["male", "female"].includes(gender)) return res.status(400).json({ message: "Select male or female (used for hostel facilities)" });
+    if (await User.exists({ email })) return res.status(409).json({ message: "An account with this email already exists" });
 
-        const hashedPassword = await bcrypt.hash(password, 10);
-        const newUser = new Student({ email, password: hashedPassword, gender });
-        await newUser.save();
-
-        res.status(201).json({ message: "Student registered successfully" });
-    } catch (error) {
-        res.status(500).json({ message: "Server error" });
-    }
+    const user = await User.create({ name, email, gender, role: "student", password: await bcrypt.hash(password, 12) });
+    res.status(201).json({ token: sign(user), user: publicUser(user) });
+  } catch (err) {
+    next(err);
+  }
 });
 
-// Staff Registration
-router.post('/register/staff', async (req, res) => {
-    const { email, password, assignedFacility } = req.body;
-
-    try {
-        const existingUser = await Staff.findOne({ email });
-        if (existingUser) return res.status(400).json({ message: "User already exists" });
-
-        const hashedPassword = await bcrypt.hash(password, 10);
-        const newStaff = new Staff({ email, password: hashedPassword, assignedFacility });
-        await newStaff.save();
-
-        res.status(201).json({ message: "Staff registered successfully" });
-    } catch (error) {
-        res.status(500).json({ message: "Server error" });
+router.post("/login", async (req, res, next) => {
+  try {
+    const email = String(req.body.email || "").trim().toLowerCase();
+    const user = await User.findOne({ email }).select("+password");
+    // Same answer for unknown email and wrong password.
+    if (!user || !(await bcrypt.compare(String(req.body.password || ""), user.password))) {
+      return res.status(401).json({ message: "Invalid email or password" });
     }
+    res.json({ token: sign(user), user: publicUser(user) });
+  } catch (err) {
+    next(err);
+  }
 });
 
-// User Login
-router.post('/login', async (req, res) => {
-    const { email, password } = req.body;
-
-    try {
-        let user = await Student.findOne({ email }) || await Staff.findOne({ email });
-        if (!user) return res.status(400).json({ message: "User not found" });
-
-        const isMatch = await bcrypt.compare(password, user.password);
-        if (!isMatch) return res.status(400).json({ message: "Invalid credentials" });
-
-        const token = jwt.sign(
-            { email: user.email, gender: user.gender, role: user.assignedFacility ? "staff" : "student" },
-            process.env.JWT_SECRET,
-            { expiresIn: "1h" }
-        );
-        
-
-        res.json({ token, role: user.assignedFacility ? "staff" : "student" });
-    } catch (error) {
-        res.status(500).json({ message: "Server error", error });
-    }
+router.get("/me", requireAuth, async (req, res) => {
+  await req.user.populate("facility", "name location");
+  res.json({ user: publicUser(req.user) });
 });
 
 module.exports = router;
-router.get('/test', (req, res) => {
-    res.json({ message: "Auth route is working!" });
-});
+module.exports.publicUser = publicUser;

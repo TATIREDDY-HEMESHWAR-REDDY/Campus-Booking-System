@@ -1,61 +1,36 @@
-import { createContext, useState, useEffect } from "react";
-import { login } from "../api/authApi";
+import { createContext, useCallback, useContext, useEffect, useState } from "react";
+import { api } from "../api";
 
-export const AuthContext = createContext();
-console.log("Stored Token in Context:", localStorage.getItem("token"));
+const AuthContext = createContext(null);
 
-export const AuthProvider = ({ children }) => {
+export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
-  const [token, setToken] = useState(localStorage.getItem("token") || null);
+  const [ready, setReady] = useState(false);
 
-  // Function to decode JWT
-  const decodeToken = (token) => {
-    try {
-      const decoded = JSON.parse(atob(token.split(".")[1]));
-      console.log("Decoded Token:", decoded);
-      return decoded;
-    } catch (error) {
-      console.error("Error decoding token:", error);
-      return null;
-    }
-  };
-
-  // On page load, decode token and set user
+  // Ask the server who we are instead of trusting a decoded token.
   useEffect(() => {
-    if (token) {
-      const decodedUser = decodeToken(token);
-      if (decodedUser) {
-        setUser(decodedUser);
-      } else {
-        handleLogout(); // Invalid token, log out the user
-      }
-    }
-  }, [token]);
+    if (!localStorage.getItem("token")) return setReady(true);
+    api
+      .get("/auth/me")
+      .then((res) => setUser(res.data.user))
+      .catch(() => localStorage.removeItem("token"))
+      .finally(() => setReady(true));
+  }, []);
 
-  const handleLogin = async (credentials) => {
-    try {
-      const response = await login(credentials);
-      const decodedUser = decodeToken(response.data.token); // Decode user from token
-      console.log("Decoded User on Login:", decodedUser); // Debugging line
-  
-      setUser(decodedUser);
-      setToken(response.data.token);
-      localStorage.setItem("token", response.data.token);
-    } catch (error) {
-      console.error("Login failed", error);
-    }
+  const start = (data) => {
+    localStorage.setItem("token", data.token);
+    setUser(data.user);
+    return data.user;
   };
-  
-
-  const handleLogout = () => {
-    setUser(null);
-    setToken(null);
+  const login = useCallback(async (email, password) => start((await api.post("/auth/login", { email, password })).data), []);
+  const register = useCallback(async (form) => start((await api.post("/auth/register", form)).data), []);
+  const logout = useCallback(() => {
     localStorage.removeItem("token");
-  };
+    setUser(null);
+  }, []);
 
-  return (
-    <AuthContext.Provider value={{ user, token, handleLogin, handleLogout }}>
-      {children}
-    </AuthContext.Provider>
-  );
-};
+  return <AuthContext.Provider value={{ user, ready, login, register, logout }}>{children}</AuthContext.Provider>;
+}
+
+export const useAuth = () => useContext(AuthContext);
+export const homeFor = (user) => (user?.role === "student" ? "/book" : "/manage");

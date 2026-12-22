@@ -44,6 +44,7 @@ router.post("/login", async (req, res, next) => {
     if (!user || !(await bcrypt.compare(String(req.body.password || ""), user.password))) {
       return res.status(401).json({ message: "Invalid email or password" });
     }
+    await user.populate("facility", "name location");
     res.json({ token: sign(user), user: publicUser(user) });
   } catch (err) {
     next(err);

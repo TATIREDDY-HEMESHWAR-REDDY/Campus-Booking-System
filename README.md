@@ -2,6 +2,8 @@
 
 A MERN application for booking campus facilities (study rooms, courts, hostel gyms) by the hour. Students pick a facility, a day and a free slot. The staff member in charge of that facility approves or rejects the request.
 
+![Booking page with a requested slot](docs/booking.jpg)
+
 ## Features
 
 - **Slot grid:** a 7-day view of every slot, marked free, taken, yours or already started
